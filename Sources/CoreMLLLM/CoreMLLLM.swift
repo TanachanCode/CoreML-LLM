@@ -587,9 +587,16 @@ public final class CoreMLLLM: @unchecked Sendable {
         // cheap (~1 s on iPhone) but first predict compiles the graph
         // (~30 s observed) — running it on a utility queue hides the
         // cost behind user typing time.
+        // VISION_LAZY=1の時は最初の読み込み時に画像モデルを読み込まず、暖気やコンパイルもしない (追加)
+        // 最初に画像を使ったときに processImage が画像を読み込む
+        let visionLazy = ProcessInfo.processInfo.environment["LLM_VISION_LAZY"] == "1"
+        if visionLazy, llm.visionModelURL != nil {
+            print("[Load] vision lazy — load + compile on first image (LLM_VISION_LAZY=1)")
+        }
         if let url = llm.visionModelURL,
            let cfg = llm.visionConfig,
-           !llm.visionUsesANEBuild {
+           !llm.visionUsesANEBuild,
+           !visionLazy {
             do {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 let m = try MLModel(contentsOf: url, configuration: cfg)
