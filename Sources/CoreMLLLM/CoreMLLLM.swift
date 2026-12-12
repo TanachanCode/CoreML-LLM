@@ -565,7 +565,11 @@ public final class CoreMLLLM: @unchecked Sendable {
         // Those loads can evict the early ANE cache set up during
         // ChunkedEngine.load, leaving the first user decode ~50ms slower
         // per step and the first spec burst ~100ms slower.
-        if let engine = llm.chunkedEngine {
+        //LLM_SKIP_PREWARM=1の時は最終の暖気処理もしない
+        let skipPrewarm = ProcessInfo.processInfo.environment["LLM_SKIP_PREWARM"] == "1"
+        if skipPrewarm, llm.chunkedEngine != nil {
+            print("[Load] final prewarm skipped (LLM_SKIP_PREWARM=1)")
+        if let engine = llm.chunkedEngine, !skipPrewarm {
             do {
                 try engine.finalPrewarm()
             } catch {

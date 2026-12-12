@@ -840,13 +840,19 @@ final class ChunkedEngine {
         // may load additional models (EAGLE-3 draft/fusion, cross-vocab Qwen,
         // etc.) which can evict this ANE cache — call engine.finalPrewarm()
         // at end of full load to re-warm decode + verify paths.
-        let warmT0 = CFAbsoluteTimeGetCurrent()
-        for i in 0..<4 {
-            _ = try engine.predictStep(tokenID: 0, position: i)
+        // LLM_SKIP_PREWARM=1の時は読み込み時の暖気をしない
+        // アプリ側にて文字の打ち初めに暖気をさせる
+        let skipPrewarm = ProcessInfo.processInfo.environment["LLM_SKIP_PREWARM"] == "1"
+        if skipPrewarm {
+            print("[Load] ANE prewarm skipped (LLM_SKIP_PREWARM=1)")
+        } else {
+            let warmT0 = CFAbsoluteTimeGetCurrent()
+            for i in 0..<4 {
+                _ = try engine.predictStep(tokenID: 0, position: i)
+            }
+            engine.reset()
+            print("[Load] ANE prewarm (4 steps) done in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - warmT0))s")
         }
-        engine.reset()
-        print("[Load] ANE prewarm (4 steps) done in \(String(format: "%.2f", CFAbsoluteTimeGetCurrent() - warmT0))s")
-
         // Deferred prefill: load the 4 prefill chunks in the background and
         // attach them once done. Callers can `await engine.prefillLoadTask?.value`
         // to block on completion. Most code paths instead gate on `hasPrefill`,
