@@ -569,6 +569,7 @@ public final class CoreMLLLM: @unchecked Sendable {
         let skipPrewarm = ProcessInfo.processInfo.environment["LLM_SKIP_PREWARM"] == "1"
         if skipPrewarm, llm.chunkedEngine != nil {
             print("[Load] final prewarm skipped (LLM_SKIP_PREWARM=1)")
+        }
         if let engine = llm.chunkedEngine, !skipPrewarm {
             do {
                 try engine.finalPrewarm()
