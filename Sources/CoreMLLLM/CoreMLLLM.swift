@@ -64,6 +64,8 @@ public final class CoreMLLLM: @unchecked Sendable {
     /// preprocessing path (forced 768×768 resize, fp16 pixel values,
     /// no padding) and the ANE-friendly compute unit selection.
     private var visionUsesANEBuild: Bool = false
+    //画像モデルの準備　GPUコンパイルが済んだら true にする 2回目の準備をしないために使用する
+    private var visionPrepared = false
 
     // Optional video-grade vision encoder (max_soft_tokens=70 → 64
     // tokens/frame). When present, replaces the Phase 1 Swift 2×2 pool.
@@ -578,75 +580,19 @@ public final class CoreMLLLM: @unchecked Sendable {
             }
         }
 
-        // Warm the vision encoder in the background — first-call ANE
-        // compile / weight paging costs ~550 ms on iPhone 17 Pro for
-        // the still-image ANE build, which lands right on TTFT for the
-        // first image prompt. A dry forward with zero pixel values and
-        // a full 48×48 grid compiles the ANE graph and pages the
-        // 326 MB of weights in so the first real image call drops to
-        // steady-state (~200-300 ms).
-        //
-        // The legacy GPU build is now the default; prewarm it with a
-        // dummy 48×48 (multiple-of-48) grid so first-call compile
-        // doesn't land on TTFT for the first real image. GPU load is
-        // cheap (~1 s on iPhone) but first predict compiles the graph
-        // (~30 s observed) — running it on a utility queue hides the
-        // cost behind user typing time.
         // VISION_LAZY=1の時は最初の読み込み時に画像モデルを読み込まず、暖気やコンパイルもしない (追加)
         // 最初に画像を使ったときに processImage が画像を読み込む
         let visionLazy = ProcessInfo.processInfo.environment["LLM_VISION_LAZY"] == "1"
         if visionLazy, llm.visionModelURL != nil {
             print("[Load] vision lazy — load + compile on first image (LLM_VISION_LAZY=1)")
         }
-        if let url = llm.visionModelURL,
-           let cfg = llm.visionConfig,
-           !llm.visionUsesANEBuild,
-           !visionLazy {
-            do {
-                let t0 = CFAbsoluteTimeGetCurrent()
-                let m = try MLModel(contentsOf: url, configuration: cfg)
-                llm.visionModel = m
-                let dt = CFAbsoluteTimeGetCurrent() - t0
-                print("[Load] vision GPU load done in \(String(format: "%.1f", dt))s")
-                DispatchQueue.global(qos: .utility).async {
-                    do {
-                        let tw = CFAbsoluteTimeGetCurrent()
-                        let pd = 16 * 16 * 3
-                        let total = 2520
-                        let pv = try MLMultiArray(
-                            shape: [1, NSNumber(value: total), NSNumber(value: pd)],
-                            dataType: .float32)
-                        let pid = try MLMultiArray(
-                            shape: [1, NSNumber(value: total), 2], dataType: .int32)
-                        let pidp = pid.dataPointer.bindMemory(
-                            to: Int32.self, capacity: total * 2)
-                        var k = 0
-                        for py in 0..<48 {
-                            for px in 0..<48 {
-                                pidp[k * 2] = Int32(px)
-                                pidp[k * 2 + 1] = Int32(py)
-                                k += 1
-                            }
-                        }
-                        for i in (48 * 48)..<total {
-                            pidp[i * 2] = -1
-                            pidp[i * 2 + 1] = -1
-                        }
-                        let input = try MLDictionaryFeatureProvider(dictionary: [
-                            "pixel_values": MLFeatureValue(multiArray: pv),
-                            "pixel_position_ids": MLFeatureValue(multiArray: pid),
-                        ])
-                        _ = try m.prediction(from: input)
-                        let dw = CFAbsoluteTimeGetCurrent() - tw
-                        print("[Load] vision GPU prewarm predict in \(String(format: "%.1f", dw))s")
-                    } catch {
-                        print("[Load] vision GPU prewarm predict skipped: \(error)")
-                    }
-                }
-            } catch {
-                print("[Load] vision GPU load skipped: \(error)")
+
+        if !visionLazy, !llm.visionUsesANEBuild, llm.visionModelURL != nil {
+            DispatchQueue.global(qos: .utility).async {
+                llm.prepareVision()
             }
         }
+
         if let url = llm.visionModelURL,
            let cfg = llm.visionConfig,
            llm.visionUsesANEBuild {
@@ -1403,6 +1349,65 @@ public final class CoreMLLLM: @unchecked Sendable {
     public func clearImageCache() {
         cachedImageFeatures = nil
     }
+
+    //画像モデルを読み込んでGPUの準備（コンパイル）を先にしておく関数
+    //GPUは最初に画像を通したときにコンパイルが走るので準備なしだと1枚目の認識に時間がかかる
+    //iPhone15では準備なしだと一枚目が21~36秒　ありだと約4.5秒、準備の結果は60秒後も残る
+    //準備には13秒かかるためメインスレッド以外から呼ぶ
+    //一度準備が済んだら2回目以降は何もしない
+    public func prepareVision() {
+        if visionPrepared {
+            print("[Vision] already prepared")
+            return
+        }
+        //GPU版の画像モデルがあるときだけ準備する（ANE版は今まで通り読み込み時に処理）
+        guard let url = visionModelURL, let cfg = visionConfig, !visionUsesANEBuild else { return }
+        do {
+            //画像モデルの読み込み　画像モデルがまだ読み込まれていなければ読み込む（約1秒）
+            if visionModel == nil {
+                let t0 = CFAbsoluteTimeGetCurrent()
+                visionModel = try MLModel(contentsOf: url, configuration: cfg)
+                print("[Vision] GPU load done in \(String(format: "%.1f", CFAbsoluteTimeGetCurrent() - t0))s")
+            }
+            guard let m = visionModel else { return }
+
+            //GPUコンパイル　中身が0のダミー画像をモデルに1回通してGPUのコンパイルを済ませる
+            let tw = CFAbsoluteTimeGetCurrent()
+            let pd = 16 * 16 * 3//16×16ピクセルの小さな四角（パッチ）1つ分のRGBの数
+            let total = 2520//モデルが受け取るパッチの数（固定）
+            let pv = try MLMultiArray(
+                shape: [1, NSNumber(value: total), NSNumber(value: pd)],
+                dataType: .float32)
+            let pid = try MLMultiArray(
+                shape: [1, NSNumber(value: total), 2], dataType: .int32)
+            let pidp = pid.dataPointer.bindMemory(
+                to: Int32.self, capacity: total * 2)
+            //48×48個のパッチに、それぞれの位置（横、縦）を書き込む
+            var k = 0
+            for py in 0..<48 {
+                for px in 0..<48 {
+                    pidp[k * 2] = Int32(px)
+                    pidp[k * 2 + 1] = Int32(py)
+                    k += 1
+                }
+            }
+            //残りのパッチは「使わない」という意味の -1 にする
+            for i in (48 * 48)..<total {
+                pidp[i * 2] = -1
+                pidp[i * 2 + 1] = -1
+            }
+            let input = try MLDictionaryFeatureProvider(dictionary: [
+                "pixel_values": MLFeatureValue(multiArray: pv),
+                "pixel_position_ids": MLFeatureValue(multiArray: pid),
+            ])
+            _ = try m.prediction(from: input)
+            visionPrepared = true
+            print("[Vision] GPU prewarm predict in \(String(format: "%.1f", CFAbsoluteTimeGetCurrent() - tw))s")
+        } catch {
+            print("[Vision] prepare skipped: \(error)")
+        }
+    }
+
 
     // MARK: - Bench helpers (offline harness use only; not for production)
 
