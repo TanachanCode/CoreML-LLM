@@ -1678,7 +1678,9 @@ public final class CoreMLLLM: @unchecked Sendable {
             case .assistant:
                 p += "<|turn>model\n\(m.content)<turn|>\n"
             case .system:
-                break
+                //Gemma 4にはシステムプロンプトの枠があるのでシステムプロンプト（ルール）をその枠で渡す
+                //変更前は break で捨てていた
+                p += "<|turn>system\n\(m.content)<turn|>\n"  
             }
         }
         return p + "<|turn>model\n"
